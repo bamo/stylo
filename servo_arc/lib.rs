@@ -111,12 +111,12 @@ impl<T> UniqueArc<T> {
         unsafe {
             let layout = Layout::new::<ArcInner<mem::MaybeUninit<T>>>();
             let ptr = alloc::alloc(layout);
-            let mut p = ptr::NonNull::new(ptr)
+            let p = ptr::NonNull::new(ptr)
                 .unwrap_or_else(|| alloc::handle_alloc_error(layout))
                 .cast::<ArcInner<mem::MaybeUninit<T>>>();
-            ptr::write(&mut p.as_mut().count, atomic::AtomicUsize::new(1));
+            (&raw mut (*p.as_ptr()).count).write(atomic::AtomicUsize::new(1));
             #[cfg(feature = "track_alloc_size")]
-            ptr::write(&mut p.as_mut().alloc_size, layout.size());
+            (&raw mut (*p.as_ptr()).alloc_size).write(layout.size());
 
             #[cfg(feature = "gecko_refcount_logging")]
             {
@@ -174,14 +174,7 @@ unsafe impl<T: ?Sized + Sync + Send> Sync for Arc<T> {}
 #[repr(C)]
 struct ArcInner<T: ?Sized> {
     count: atomic::AtomicUsize,
-    // NOTE(emilio): This needs to be here so that HeaderSlice<> is deallocated properly if the
-    // allocator relies on getting the right Layout. We don't need to track the right alignment,
-    // since we know that statically.
-    //
-    // This member could be completely avoided once min_specialization feature is stable (by
-    // implementing a trait for HeaderSlice that gives you the right layout). For now, servo-only
-    // since Gecko doesn't need it (its allocator doesn't need the size for the alignments we care
-    // about). See https://github.com/rust-lang/rust/issues/31844.
+    // Retain the size field in the upstream tracking configuration.
     #[cfg(feature = "track_alloc_size")]
     alloc_size: usize,
     data: T,
@@ -248,7 +241,9 @@ impl<T> Arc<T> {
     /// Note: This returns a pointer to the data T, which is offset in the allocation.
     #[inline]
     pub fn into_raw(this: Self) -> *const T {
-        let ptr = unsafe { &((*this.ptr()).data) as *const _ };
+        // FFI callers may later supply a reference through ArcBorrow::from_ref.
+        this.ptr().expose_provenance();
+        let ptr = unsafe { &raw const (*this.ptr()).data };
         mem::forget(this);
         ptr
     }
@@ -314,7 +309,10 @@ impl<T> Arc<T> {
     /// and can be converted into more `Arc<T>`s if necessary.
     #[inline]
     pub fn borrow_arc<'a>(&'a self) -> ArcBorrow<'a, T> {
-        ArcBorrow(&**self)
+        ArcBorrow {
+            inner: self.p,
+            lifetime: PhantomData,
+        }
     }
 
     /// Returns the address on the heap of the Arc itself -- not the T within it -- for memory
@@ -681,39 +679,31 @@ impl<T: Serialize> Serialize for Arc<T> {
     }
 }
 
-/// Structure to allow Arc-managing some fixed-sized data and a variably-sized
-/// slice in a single allocation.
-///
-/// cbindgen:derive-eq=false
-/// cbindgen:derive-neq=false
-#[derive(Eq)]
+/// Fixed-sized header and variable-length data behind one thin Arc handle.
 #[repr(C)]
 pub struct HeaderSlice<H, T> {
     /// The fixed-sized data.
     pub header: H,
-
-    /// The length of the slice at our end.
-    len: usize,
-
-    /// The dynamically-sized data.
-    data: [T; 0],
+    data: SliceStorage<T>,
 }
+
+enum SliceStorage<T> {
+    // A sized HeaderSlice can move through a unique Arc. Its elements move with it.
+    Owned(Box<[T]>),
+    // Points into the permanent buffer supplied to the unsafe static constructor.
+    Static(ptr::NonNull<[T]>),
+}
+
+// The private static variant is initialized before publication and never freed.
+// Element access follows the same borrowing rules as the owned slice.
+unsafe impl<T: Send> Send for SliceStorage<T> {}
+unsafe impl<T: Sync> Sync for SliceStorage<T> {}
+
+impl<H: Eq, T: Eq> Eq for HeaderSlice<H, T> {}
 
 impl<H: PartialEq, T: PartialEq> PartialEq for HeaderSlice<H, T> {
     fn eq(&self, other: &Self) -> bool {
         self.header == other.header && self.slice() == other.slice()
-    }
-}
-
-impl<H, T> Drop for HeaderSlice<H, T> {
-    fn drop(&mut self) {
-        unsafe {
-            let mut ptr = self.data_mut();
-            for _ in 0..self.len {
-                std::ptr::drop_in_place(ptr);
-                ptr = ptr.offset(1);
-            }
-        }
     }
 }
 
@@ -730,29 +720,25 @@ impl<H, T> HeaderSlice<H, T> {
     /// Returns the dynamically sized slice in this HeaderSlice.
     #[inline(always)]
     pub fn slice(&self) -> &[T] {
-        unsafe { std::slice::from_raw_parts(self.data(), self.len) }
+        match &self.data {
+            SliceStorage::Owned(data) => data,
+            SliceStorage::Static(data) => unsafe { data.as_ref() },
+        }
     }
 
-    #[inline(always)]
-    fn data(&self) -> *const T {
-        std::ptr::addr_of!(self.data) as *const _
-    }
-
-    #[inline(always)]
-    fn data_mut(&mut self) -> *mut T {
-        std::ptr::addr_of_mut!(self.data) as *mut _
-    }
-
-    /// Returns the dynamically sized slice in this HeaderSlice.
+    /// Returns mutable access to the elements under an exclusive borrow.
     #[inline(always)]
     pub fn slice_mut(&mut self) -> &mut [T] {
-        unsafe { std::slice::from_raw_parts_mut(self.data_mut(), self.len) }
+        match &mut self.data {
+            SliceStorage::Owned(data) => data,
+            SliceStorage::Static(data) => unsafe { data.as_mut() },
+        }
     }
 
-    /// Returns the len of the slice.
+    /// Returns the number of elements.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.len
+        self.slice().len()
     }
 }
 
@@ -764,12 +750,9 @@ impl<H, T> Arc<HeaderSlice<H, T>> {
     ///
     /// # Safety
     ///
-    /// `alloc` is used to get a pointer to the memory into which the
-    /// dynamically sized ArcInner<HeaderSlice<H, T>> value will be
-    /// written.  If `is_static` is true, then `alloc` must return a
-    /// pointer into some static memory allocation.  If it is false,
-    /// then `alloc` must return an allocation that can be dellocated
-    /// by calling Box::from_raw::<ArcInner<HeaderSlice<H, T>>> on it.
+    /// `alloc` must return null or fresh writable storage for the supplied layout.
+    /// Static storage must live for the rest of the process. Counted storage must
+    /// be compatible with the global allocator's deallocation of that layout.
     #[inline]
     pub unsafe fn from_header_and_iter_alloc<F, I>(
         alloc: F,
@@ -782,58 +765,58 @@ impl<H, T> Arc<HeaderSlice<H, T>> {
         F: FnOnce(Layout) -> *mut u8,
         I: Iterator<Item = T>,
     {
-        assert_ne!(size_of::<T>(), 0, "Need to think about ZST");
-
-        let layout = Layout::new::<ArcInner<HeaderSlice<H, T>>>();
-        debug_assert!(layout.align() >= align_of::<T>());
-        debug_assert!(layout.align() >= align_of::<usize>());
-        let array_layout = Layout::array::<T>(num_items).expect("Overflow");
-        let (layout, _offset) = layout.extend(array_layout).expect("Overflow");
-        let p = unsafe {
-            // Allocate the buffer.
-            let buffer = alloc(layout);
-            let mut p = ptr::NonNull::new(buffer)
-                .unwrap_or_else(|| alloc::handle_alloc_error(layout))
-                .cast::<ArcInner<HeaderSlice<H, T>>>();
-
-            // Write the data.
-            //
-            // Note that any panics here (i.e. from the iterator) are safe, since
-            // we'll just leak the uninitialized memory.
-            let count = if is_static {
-                atomic::AtomicUsize::new(STATIC_REFCOUNT)
-            } else {
-                atomic::AtomicUsize::new(1)
-            };
-            ptr::write(&mut p.as_mut().count, count);
-            #[cfg(feature = "track_alloc_size")]
-            ptr::write(&mut p.as_mut().alloc_size, layout.size());
-            ptr::write(&mut p.as_mut().data.header, header);
-            ptr::write(&mut p.as_mut().data.len, num_items);
-            if num_items != 0 {
-                let mut current = std::ptr::addr_of_mut!(p.as_mut().data.data) as *mut T;
-                for _ in 0..num_items {
-                    ptr::write(
-                        current,
-                        items
-                            .next()
-                            .expect("ExactSizeIterator over-reported length"),
-                    );
-                    current = current.offset(1);
-                }
-                // We should have consumed the buffer exactly, maybe accounting
-                // for some padding from the alignment.
-                debug_assert!(
-                    (buffer.add(layout.size()) as usize - current as *mut u8 as usize)
-                        < layout.align()
-                );
+        let head = Layout::new::<ArcInner<HeaderSlice<H, T>>>();
+        let allocate = |layout| {
+            ptr::NonNull::new(alloc(layout)).unwrap_or_else(|| alloc::handle_alloc_error(layout))
+        };
+        let (p, _layout, header, data) = if is_static {
+            // Shared-memory values may contain pointers into the permanent buffer.
+            // They must never run Rust heap destructors, including during unwinding.
+            let header = mem::ManuallyDrop::new(header);
+            assert_ne!(size_of::<T>(), 0, "Need to think about ZST");
+            let elements = Layout::array::<T>(num_items).expect("Overflow");
+            let (layout, offset) = head.extend(elements).expect("Overflow");
+            let p = allocate(layout);
+            let start = unsafe { p.add(offset).cast::<T>() };
+            for i in 0..num_items {
+                let value = items
+                    .next()
+                    .expect("ExactSizeIterator over-reported length");
+                unsafe { start.add(i).write(value) };
             }
+            assert!(
+                items.next().map(mem::ManuallyDrop::new).is_none(),
+                "ExactSizeIterator under-reported length"
+            );
+            let data = SliceStorage::Static(ptr::NonNull::slice_from_raw_parts(start, num_items));
+            (p, layout, mem::ManuallyDrop::into_inner(header), data)
+        } else {
+            assert_ne!(size_of::<T>(), 0, "Need to think about ZST");
+            Layout::array::<T>(num_items).expect("Overflow");
+            // Finish fallible iteration before acquiring the custom header allocation.
+            let values: Box<[T]> = items.by_ref().take(num_items).collect();
+            assert_eq!(
+                values.len(),
+                num_items,
+                "ExactSizeIterator over-reported length"
+            );
             assert!(
                 items.next().is_none(),
                 "ExactSizeIterator under-reported length"
             );
-            p
+            (allocate(head), head, header, SliceStorage::Owned(values))
         };
+        let p = p.cast::<ArcInner<HeaderSlice<H, T>>>();
+        // The heap header is always sized, including when alloc-size tracking is off.
+        // The static buffer is never deallocated by Arc.
+        unsafe {
+            p.write(ArcInner {
+                count: atomic::AtomicUsize::new(if is_static { STATIC_REFCOUNT } else { 1 }),
+                #[cfg(feature = "track_alloc_size")]
+                alloc_size: _layout.size(),
+                data: HeaderSlice { header, data },
+            });
+        }
         #[cfg(feature = "gecko_refcount_logging")]
         unsafe {
             if !is_static {
@@ -843,7 +826,7 @@ impl<H, T> Arc<HeaderSlice<H, T>> {
             }
         }
 
-        // Return the fat Arc.
+        // Return a one-word handle.
         assert_eq!(
             size_of::<Self>(),
             size_of::<usize>(),
@@ -930,22 +913,27 @@ impl<H, T> UniqueArc<HeaderSlice<H, T>> {
     }
 }
 
-/// A "borrowed `Arc`". This is a pointer to
-/// a T that is known to have been allocated within an
-/// `Arc`.
-///
-/// This is equivalent in guarantees to `&Arc<T>`, however it is
-/// a bit more flexible. To obtain an `&Arc<T>` you must have
-/// an `Arc<T>` instance somewhere pinned down until we're done with it.
-/// It's also a direct pointer to `T`, so using this involves less pointer-chasing
-///
-/// However, C++ code may hand us refcounted things as pointers to T directly,
-/// so we have to conjure up a temporary `Arc` on the stack each time.
-///
-/// `ArcBorrow` lets us deal with borrows of known-refcounted objects
-/// without needing to worry about where the `Arc<T>` is.
-#[derive(Debug, Eq, PartialEq)]
-pub struct ArcBorrow<'a, T: 'a>(&'a T);
+/// A borrow of an Arc allocation with access to its reference count.
+pub struct ArcBorrow<'a, T> {
+    inner: ptr::NonNull<ArcInner<T>>,
+    lifetime: PhantomData<&'a Arc<T>>,
+}
+
+// A borrow may create a new owning Arc on the receiving thread.
+unsafe impl<T: Send + Sync> Send for ArcBorrow<'_, T> {}
+unsafe impl<T: Send + Sync> Sync for ArcBorrow<'_, T> {}
+
+impl<T: fmt::Debug> fmt::Debug for ArcBorrow<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("ArcBorrow").field(self.get()).finish()
+    }
+}
+impl<T: PartialEq> PartialEq for ArcBorrow<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+impl<T: Eq> Eq for ArcBorrow<'_, T> {}
 
 impl<'a, T> Copy for ArcBorrow<'a, T> {}
 impl<'a, T> Clone for ArcBorrow<'a, T> {
@@ -959,23 +947,30 @@ impl<'a, T> ArcBorrow<'a, T> {
     /// Clone this as an `Arc<T>`. This bumps the refcount.
     #[inline]
     pub fn clone_arc(&self) -> Arc<T> {
-        let arc = unsafe { Arc::from_raw(self.0) };
-        // addref it!
-        mem::forget(arc.clone());
-        arc
+        self.with_arc(Arc::clone)
     }
 
     /// For constructing from a reference known to be Arc-backed,
-    /// e.g. if we obtain such a reference over FFI
+    /// e.g. if we obtain such a reference over FFI.
+    ///
+    /// # Safety
+    /// The original Arc allocation's provenance must have been exposed (as by
+    /// `Arc::into_raw`), and an owner must keep it alive for the entire borrow.
+    /// Use `Arc::borrow_arc` when borrowing an Arc directly.
     #[inline]
     pub unsafe fn from_ref(r: &'a T) -> Self {
-        ArcBorrow(r)
+        let address = ptr::from_ref(r).addr() - data_offset::<T>();
+        let root = ptr::with_exposed_provenance_mut(address);
+        ArcBorrow {
+            inner: unsafe { ptr::NonNull::new_unchecked(root) },
+            lifetime: PhantomData,
+        }
     }
 
     /// Compare two `ArcBorrow`s via pointer equality. Will only return
     /// true if they come from the same allocation
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
-        this.0 as *const T == other.0 as *const T
+        this.inner == other.inner
     }
 
     /// Temporarily converts |self| into a bonafide Arc and exposes it to the
@@ -984,23 +979,20 @@ impl<'a, T> ArcBorrow<'a, T> {
     pub fn with_arc<F, U>(&self, f: F) -> U
     where
         F: FnOnce(&Arc<T>) -> U,
-        T: 'static,
     {
-        // Synthesize transient Arc, which never touches the refcount.
-        let transient = unsafe { mem::ManuallyDrop::new(Arc::from_raw(self.0)) };
-
-        // Expose the transient Arc to the callback, which may clone it if it wants.
-        let result = f(&transient);
-
-        // Forward the result.
-        result
+        // The borrowed owner retains its count even when the callback unwinds.
+        let arc = mem::ManuallyDrop::new(Arc {
+            p: self.inner,
+            phantom: PhantomData,
+        });
+        f(&arc)
     }
 
     /// Similar to deref, but uses the lifetime |a| rather than the lifetime of
     /// self, which is incompatible with the signature of the Deref trait.
     #[inline]
     pub fn get(&self) -> &'a T {
-        self.0
+        unsafe { &(*self.inner.as_ptr()).data }
     }
 }
 
@@ -1009,7 +1001,7 @@ impl<'a, T> Deref for ArcBorrow<'a, T> {
 
     #[inline]
     fn deref(&self) -> &T {
-        self.0
+        self.get()
     }
 }
 
@@ -1075,13 +1067,16 @@ impl<A, B> ArcUnion<A, B> {
     #[inline]
     pub fn borrow(&self) -> ArcUnionBorrow<'_, A, B> {
         if self.is_first() {
-            let ptr = self.p.as_ptr() as *const ArcInner<A>;
-            let borrow = unsafe { ArcBorrow::from_ref(&(*ptr).data) };
-            ArcUnionBorrow::First(borrow)
+            ArcUnionBorrow::First(ArcBorrow {
+                inner: self.p.cast(),
+                lifetime: PhantomData,
+            })
         } else {
-            let ptr = ((self.p.as_ptr() as usize) & !0x1) as *const ArcInner<B>;
-            let borrow = unsafe { ArcBorrow::from_ref(&(*ptr).data) };
-            ArcUnionBorrow::Second(borrow)
+            let ptr = self.p.as_ptr().map_addr(|addr| addr & !1);
+            ArcUnionBorrow::Second(ArcBorrow {
+                inner: unsafe { ptr::NonNull::new_unchecked(ptr.cast()) },
+                lifetime: PhantomData,
+            })
         }
     }
 
@@ -1094,14 +1089,14 @@ impl<A, B> ArcUnion<A, B> {
 
     /// Creates an `ArcUnion` from an instance of the second type.
     pub fn from_second(other: Arc<B>) -> Self {
-        let union = unsafe { Self::new(((other.ptr() as usize) | 0x1) as *mut _) };
+        let union = unsafe { Self::new(other.ptr().map_addr(|addr| addr | 1).cast()) };
         mem::forget(other);
         union
     }
 
     /// Returns true if this `ArcUnion` contains the first type.
     pub fn is_first(&self) -> bool {
-        self.p.as_ptr() as usize & 0x1 == 0
+        self.p.as_ptr().addr() & 1 == 0
     }
 
     /// Returns true if this `ArcUnion` contains the second type.
@@ -1138,12 +1133,14 @@ impl<A, B> Clone for ArcUnion<A, B> {
 impl<A, B> Drop for ArcUnion<A, B> {
     fn drop(&mut self) {
         match self.borrow() {
-            ArcUnionBorrow::First(x) => unsafe {
-                let _ = Arc::from_raw(&*x);
-            },
-            ArcUnionBorrow::Second(x) => unsafe {
-                let _ = Arc::from_raw(&*x);
-            },
+            ArcUnionBorrow::First(x) => drop(Arc {
+                p: x.inner,
+                phantom: PhantomData,
+            }),
+            ArcUnionBorrow::Second(x) => drop(Arc {
+                p: x.inner,
+                phantom: PhantomData,
+            }),
         }
     }
 }
@@ -1198,6 +1195,60 @@ mod tests {
         let x = Arc::from_header_and_iter(100u32, std::iter::empty::<i32>());
         assert_eq!(x.header, 100);
         assert!(x.slice().is_empty());
+    }
+
+    #[test]
+    fn moving_unique_headers_moves_their_elements() {
+        use super::UniqueArc;
+        #[repr(align(64))]
+        struct Element<'a>(&'a atomic::AtomicUsize);
+        impl Drop for Element<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let drops = atomic::AtomicUsize::new(0);
+        let mut a = UniqueArc::from_header_and_iter(1, [Element(&drops)].into_iter());
+        let mut b =
+            UniqueArc::from_header_and_iter(2, [Element(&drops), Element(&drops)].into_iter());
+        std::mem::swap(&mut *a, &mut *b);
+        drop(b);
+        assert_eq!(drops.load(Acquire), 1);
+        assert_eq!((a.header, a.data_mut().len()), (2, 2));
+        let union = super::ArcUnion::<(), _>::from_second(a.shareable());
+        let last = union.as_second().unwrap().clone_arc();
+        drop(union.clone());
+        drop(union);
+        assert_eq!(last.slice().len(), 2);
+        drop(last);
+        assert_eq!(drops.load(Acquire), 3);
+    }
+
+    #[test]
+    fn static_array_uses_the_supplied_buffer() {
+        #[repr(align(64))]
+        struct Buffer([u8; 512]);
+        #[repr(align(64))]
+        struct Item(u8);
+        static mut BUFFER: Buffer = Buffer([0; 512]);
+        // Only this test uses BUFFER, and static Arcs never write after construction.
+        let array = unsafe {
+            Arc::from_header_and_iter_alloc(
+                |layout| {
+                    assert!(layout.size() <= 512 && layout.align() <= 64);
+                    (&raw mut BUFFER.0).cast::<u8>()
+                },
+                8u8,
+                [Item(3), Item(5)].into_iter(),
+                2,
+                true,
+            )
+        };
+        assert!(array.is_static());
+        assert_eq!(array.clone().slice()[1].0, 5);
+        let first = array.slice().as_ptr().addr();
+        let base = (&raw const BUFFER).addr();
+        assert!(first >= base && first + std::mem::size_of_val(array.slice()) <= base + 512);
     }
 
     #[test]
