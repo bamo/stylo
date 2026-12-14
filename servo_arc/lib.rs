@@ -238,6 +238,8 @@ impl<T> Arc<T> {
     pub fn new_leaked(data: T) -> Self {
         let arc = Self::new(data);
         arc.mark_as_intentionally_leaked();
+        // The allocation is still private. Its refcount mode stays fixed after publication.
+        arc.inner().count.store(STATIC_REFCOUNT, Relaxed);
         arc
     }
 
@@ -352,14 +354,9 @@ impl<T: ?Sized> Arc<T> {
     ///
     /// It's a logic error to call this more than once, but it's not unsafe, as
     /// it'd just report negative leaks.
-    ///
-    /// The allocation is expected to live for the rest of the process, so this
-    /// also marks it static: clone()/drop() then skip the atomic refcount
-    /// updates.
     #[inline(always)]
     pub fn mark_as_intentionally_leaked(&self) {
         self.record_drop();
-        self.inner().count.store(STATIC_REFCOUNT, Relaxed);
     }
 
     // Non-inlined part of `drop`. Just invokes the destructor and calls the
@@ -1174,6 +1171,26 @@ mod tests {
                 (*self.0).fetch_add(1, SeqCst);
             }
         }
+    }
+
+    #[test]
+    fn shared_leak_annotation_preserves_ownership() {
+        let drops = atomic::AtomicUsize::new(0);
+        struct CountDrop<'a>(&'a atomic::AtomicUsize);
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+
+        let arc = Arc::new(CountDrop(&drops));
+        let other = arc.clone();
+        arc.mark_as_intentionally_leaked();
+        assert!(!arc.is_static());
+        drop(arc);
+        assert!(other.is_unique());
+        drop(other);
+        assert_eq!(drops.load(Acquire), 1);
     }
 
     #[test]
